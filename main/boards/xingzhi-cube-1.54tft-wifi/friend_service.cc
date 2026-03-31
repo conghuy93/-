@@ -149,16 +149,16 @@ bool FriendService::Initialize() {
     
     // Start heartbeat task if already paired
     if (is_paired_.load()) {
-        xTaskCreate(HeartbeatTask, "friend_hb", 2048, this, 4, &heartbeat_task_);  // prio 4: below AFE(5)
+        xTaskCreateWithCaps(HeartbeatTask, "friend_hb", 2048, this, 4, &heartbeat_task_, MALLOC_CAP_SPIRAM);  // prio 4: below AFE(5)
         
         // Start auto message task if enabled
         if (auto_message_enabled_.load() && auto_message_task_ == nullptr) {
-            xTaskCreate(AutoMessageTask, "friend_auto", 2048, this, 4, &auto_message_task_);
+            xTaskCreateWithCaps(AutoMessageTask, "friend_auto", 2048, this, 4, &auto_message_task_, MALLOC_CAP_SPIRAM);
         }
         
         // Start auto action task if enabled
         if (auto_action_enabled_.load() && auto_action_task_ == nullptr) {
-            xTaskCreate(AutoActionTask, "friend_act", 2048, this, 4, &auto_action_task_);
+            xTaskCreateWithCaps(AutoActionTask, "friend_act", 2048, this, 4, &auto_action_task_, MALLOC_CAP_SPIRAM);
         }
     }
     
@@ -177,19 +177,19 @@ void FriendService::Deinitialize() {
     
     // Stop heartbeat task
     if (heartbeat_task_ != nullptr) {
-        vTaskDelete(heartbeat_task_);
+        vTaskDeleteWithCaps(heartbeat_task_);
         heartbeat_task_ = nullptr;
     }
     
     // Stop auto message task
     if (auto_message_task_ != nullptr) {
-        vTaskDelete(auto_message_task_);
+        vTaskDeleteWithCaps(auto_message_task_);
         auto_message_task_ = nullptr;
     }
     
     // Stop auto action task
     if (auto_action_task_ != nullptr) {
-        vTaskDelete(auto_action_task_);
+        vTaskDeleteWithCaps(auto_action_task_);
         auto_action_task_ = nullptr;
     }
     
@@ -327,7 +327,7 @@ void FriendService::Unpair() {
     
     // Stop heartbeat task
     if (heartbeat_task_ != nullptr) {
-        vTaskDelete(heartbeat_task_);
+        vTaskDeleteWithCaps(heartbeat_task_);
         heartbeat_task_ = nullptr;
     }
     
@@ -509,12 +509,12 @@ void FriendService::SetAutoMessageEnabled(bool enabled) {
     if (enabled && is_paired_.load()) {
         // Start auto message task
         if (auto_message_task_ == nullptr) {
-            xTaskCreate(AutoMessageTask, "friend_auto", 2048, this, 4, &auto_message_task_);
+            xTaskCreateWithCaps(AutoMessageTask, "friend_auto", 2048, this, 4, &auto_message_task_, MALLOC_CAP_SPIRAM);
         }
     } else {
         // Stop auto message task
         if (auto_message_task_ != nullptr) {
-            vTaskDelete(auto_message_task_);
+            vTaskDeleteWithCaps(auto_message_task_);
             auto_message_task_ = nullptr;
         }
     }
@@ -545,12 +545,12 @@ void FriendService::SetAutoActionEnabled(bool enabled) {
     if (enabled && is_paired_.load()) {
         // Start auto action task
         if (auto_action_task_ == nullptr) {
-            xTaskCreate(AutoActionTask, "friend_act", 2048, this, 4, &auto_action_task_);
+            xTaskCreateWithCaps(AutoActionTask, "friend_act", 2048, this, 4, &auto_action_task_, MALLOC_CAP_SPIRAM);
         }
     } else {
         // Stop auto action task
         if (auto_action_task_ != nullptr) {
-            vTaskDelete(auto_action_task_);
+            vTaskDeleteWithCaps(auto_action_task_);
             auto_action_task_ = nullptr;
         }
     }
@@ -920,7 +920,7 @@ void FriendService::HandlePairResponse(const uint8_t* mac, const PairBroadcastPa
     
     // Start heartbeat task
     if (heartbeat_task_ == nullptr) {
-        xTaskCreate(HeartbeatTask, "friend_hb", 2048, this, 4, &heartbeat_task_);  // prio 4: below AFE(5)
+        xTaskCreateWithCaps(HeartbeatTask, "friend_hb", 2048, this, 4, &heartbeat_task_, MALLOC_CAP_SPIRAM);  // prio 4: below AFE(5)
     }
     
     // Callback
@@ -972,7 +972,7 @@ void FriendService::HandlePairConfirm(const uint8_t* mac) {
     
     // Start heartbeat
     if (heartbeat_task_ == nullptr) {
-        xTaskCreate(HeartbeatTask, "friend_hb", 2048, this, 4, &heartbeat_task_);  // prio 4: below AFE(5)
+        xTaskCreateWithCaps(HeartbeatTask, "friend_hb", 2048, this, 4, &heartbeat_task_, MALLOC_CAP_SPIRAM);  // prio 4: below AFE(5)
     }
     
     if (on_pair_cb_) {
@@ -1004,7 +1004,7 @@ void FriendService::HandleUnpair(const uint8_t* mac) {
     
     // Stop heartbeat
     if (heartbeat_task_ != nullptr) {
-        vTaskDelete(heartbeat_task_);
+        vTaskDeleteWithCaps(heartbeat_task_);
         heartbeat_task_ = nullptr;
     }
     

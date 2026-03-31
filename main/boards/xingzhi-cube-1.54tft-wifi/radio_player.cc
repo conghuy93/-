@@ -100,24 +100,34 @@ bool RadioPlayer::PlayStation(int index) {
 
     std::string url = s_stations[index].url;
 
-    // Create download thread (needs 8KB for HTTPS/TLS)
-    {
-        esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
-        cfg.stack_size = 8 * 1024;
-        cfg.prio = 5;
-        cfg.thread_name = "radio_dl";
-        esp_pthread_set_cfg(&cfg);
-        download_thread_ = std::thread(&RadioPlayer::DownloadThread, this, url);
-    }
+    try {
+        // Create download thread (needs 8KB for HTTPS/TLS)
+        {
+            esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
+            cfg.stack_size = 8 * 1024;
+            cfg.prio = 5;
+            cfg.thread_name = "radio_dl";
+            cfg.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+            esp_pthread_set_cfg(&cfg);
+            download_thread_ = std::thread(&RadioPlayer::DownloadThread, this, url);
+        }
 
-    // Create play thread (4KB is enough for decode + output)
-    {
-        esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
-        cfg.stack_size = 4 * 1024;
-        cfg.prio = 6;
-        cfg.thread_name = "radio_play";
-        esp_pthread_set_cfg(&cfg);
-        play_thread_ = std::thread(&RadioPlayer::PlayThread, this);
+        // Create play thread (4KB is enough for decode + output)
+        {
+            esp_pthread_cfg_t cfg = esp_pthread_get_default_config();
+            cfg.stack_size = 4 * 1024;
+            cfg.prio = 6;
+            cfg.thread_name = "radio_play";
+            cfg.stack_alloc_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+            esp_pthread_set_cfg(&cfg);
+            play_thread_ = std::thread(&RadioPlayer::PlayThread, this);
+        }
+    } catch (const std::system_error& e) {
+        ESP_LOGE(TAG, "Failed to create radio threads: %s", e.what());
+        stop_requested_.store(true);
+        if (download_thread_.joinable()) download_thread_.join();
+        state_.store(RadioState::STOPPED, std::memory_order_release);
+        return false;
     }
 
     return true;

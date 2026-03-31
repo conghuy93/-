@@ -33,6 +33,7 @@
 // 16px Vietnamese font (generated from Arial, includes U+1EA0-U+1EF9 + fallback to montserrat_14 for LVGL symbols)
 extern const lv_font_t font_vietnamese_16;
 #include "radio_player.h"
+#include "minitv_player.h"
 
 // Robot control
 #include "robot_control.h"
@@ -188,6 +189,17 @@ private:
     // Media cycle (double-click BOOT): 0=off→Music, 1=Music→off, 2=off→Radio, 3=Radio→off
     int media_cycle_step_ = 0;
 
+    // Video mode (MiniTV)
+    bool minitv_mode_ = false;
+    MiniTvPlayer* minitv_player_ = nullptr;
+    bool video_selection_mode_ = false;
+    int video_selected_index_ = 0;
+    lv_obj_t* video_panel_ = nullptr;
+    lv_obj_t* video_title_label_ = nullptr;
+    lv_obj_t* video_items_[7] = {nullptr};
+    esp_timer_handle_t video_selection_timer_ = nullptr;
+    static constexpr int VIDEO_VISIBLE_ITEMS = 5;
+
     // Radio mode
     bool radio_mode_ = false;
     bool radio_selection_mode_ = false;     // Radio station selection UI visible
@@ -217,6 +229,7 @@ private:
         APP_MENU_WALKIE = 0,   // Bộ đàm
         APP_MENU_MUSIC,        // Nhạc SD
         APP_MENU_RADIO,        // Radio online
+        APP_MENU_VIDEO,        // Video player
         APP_MENU_COUNT
     };
     bool app_menu_visible_ = false;
@@ -457,12 +470,12 @@ private:
         lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 12);
         
         // Menu items: icon circles + labels, laid out horizontally
-        const char* icons[] = { LV_SYMBOL_CALL, LV_SYMBOL_AUDIO, LV_SYMBOL_WIFI };
-        const char* labels[] = { "B\xe1\xbb\x99 \xc4\x91\xc3\xa0m", "Nh\xe1\xba\xa1" "c SD", "Radio" };
-        const uint32_t colors[] = { 0x2ecc71, 0x3498db, 0xe67e22 };
+        const char* icons[] = { LV_SYMBOL_CALL, LV_SYMBOL_AUDIO, LV_SYMBOL_WIFI, LV_SYMBOL_VIDEO };
+        const char* labels[] = { "B\xe1\xbb\x99 \xc4\x91\xc3\xa0m", "Nh\xe1\xba\xa1" "c SD", "Radio", "Video" };
+        const uint32_t colors[] = { 0x2ecc71, 0x3498db, 0xe67e22, 0x9b59b6 };
         
         int spacing = 240 / APP_MENU_COUNT;
-        int icon_size = 56;
+        int icon_size = 44;
         
         for (int i = 0; i < APP_MENU_COUNT; i++) {
             int cx = spacing / 2 + i * spacing;
@@ -526,14 +539,14 @@ private:
                 lv_obj_set_style_border_opa(app_menu_bgs_[i], LV_OPA_COVER, 0);
                 lv_obj_set_style_text_color(app_menu_labels_[i], lv_color_hex(0xffffff), 0);
                 // Scale up effect: slightly larger
-                lv_obj_set_size(app_menu_bgs_[i], 64, 64);
+                lv_obj_set_size(app_menu_bgs_[i], 52, 52);
                 lv_obj_set_style_text_font(app_menu_icons_[i], &lv_font_montserrat_14, 0);
             } else {
                 lv_obj_set_style_bg_opa(app_menu_bgs_[i], LV_OPA_30, 0);
                 lv_obj_set_style_border_width(app_menu_bgs_[i], 2, 0);
                 lv_obj_set_style_border_opa(app_menu_bgs_[i], LV_OPA_60, 0);
                 lv_obj_set_style_text_color(app_menu_labels_[i], lv_color_hex(0x888888), 0);
-                lv_obj_set_size(app_menu_bgs_[i], 56, 56);
+                lv_obj_set_size(app_menu_bgs_[i], 44, 44);
                 lv_obj_set_style_text_font(app_menu_icons_[i], &lv_font_montserrat_14, 0);
             }
             // Re-center icon after size change
@@ -542,8 +555,8 @@ private:
             // Re-align bg circles
             int spacing = 240 / APP_MENU_COUNT;
             int cx = spacing / 2 + i * spacing;
-            int size = (i == app_menu_selected_) ? 64 : 56;
-            lv_obj_align(app_menu_bgs_[i], LV_ALIGN_TOP_MID, cx - 120, 65 - (size - 56) / 2);
+            int size = (i == app_menu_selected_) ? 52 : 44;
+            lv_obj_align(app_menu_bgs_[i], LV_ALIGN_TOP_MID, cx - 120, 65 - (size - 44) / 2);
         }
         lvgl_port_unlock();
         
@@ -639,15 +652,13 @@ private:
                 break;
                 
             case APP_MENU_RADIO:
-                if (radio_mode_) {
-                    ShowRadioSelection();
-                } else {
-                    if (music_mode_) StopMusicMode();
-#if CONFIG_XIAOZHI_ENABLE_FRIEND_CONNECT
-                    if (walkie_mode_) ExitWalkieMode();
-#endif
-                    StartRadio(0);
-                }
+                // Always show radio station list first
+                ShowRadioSelection();
+                break;
+
+            case APP_MENU_VIDEO:
+                // Always show video selection list first
+                ShowVideoSelection();
                 break;
         }
     }
@@ -1026,29 +1037,296 @@ private:
         StartRadio(idx);
     }
 
+    // ===== Video Selection UI =====
+    void CreateVideoSelectionPanel() {
+        if (video_panel_) return;
+        
+        lvgl_port_lock(0);
+        auto screen = lv_screen_active();
+        
+        video_panel_ = lv_obj_create(screen);
+        lv_obj_set_size(video_panel_, 240, 240);
+        lv_obj_align(video_panel_, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_set_style_bg_color(video_panel_, lv_color_hex(0x0a0a28), 0);
+        lv_obj_set_style_bg_grad_color(video_panel_, lv_color_hex(0x1a0a2e), 0);
+        lv_obj_set_style_bg_grad_dir(video_panel_, LV_GRAD_DIR_VER, 0);
+        lv_obj_set_style_bg_opa(video_panel_, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(video_panel_, 0, 0);
+        lv_obj_set_style_radius(video_panel_, 0, 0);
+        lv_obj_set_style_pad_all(video_panel_, 0, 0);
+        lv_obj_set_scrollbar_mode(video_panel_, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_add_flag(video_panel_, LV_OBJ_FLAG_HIDDEN);
+        
+        video_title_label_ = lv_label_create(video_panel_);
+        lv_obj_set_style_text_font(video_title_label_, &font_vietnamese_16, 0);
+        lv_obj_set_style_text_color(video_title_label_, lv_color_hex(0x9b59b6), 0);
+        lv_label_set_text(video_title_label_, LV_SYMBOL_VIDEO " Video");
+        lv_obj_align(video_title_label_, LV_ALIGN_TOP_MID, 0, 8);
+        
+        lv_obj_t* line = lv_obj_create(video_panel_);
+        lv_obj_set_size(line, 200, 2);
+        lv_obj_align(line, LV_ALIGN_TOP_MID, 0, 28);
+        lv_obj_set_style_bg_color(line, lv_color_hex(0x9b59b6), 0);
+        lv_obj_set_style_bg_opa(line, LV_OPA_60, 0);
+        lv_obj_set_style_border_width(line, 0, 0);
+        lv_obj_set_style_radius(line, 1, 0);
+        
+        for (int i = 0; i < VIDEO_VISIBLE_ITEMS; i++) {
+            video_items_[i] = lv_label_create(video_panel_);
+            lv_obj_set_style_text_font(video_items_[i], &font_vietnamese_16, 0);
+            lv_obj_set_style_text_color(video_items_[i], lv_color_hex(0xecf0f1), 0);
+            lv_obj_set_width(video_items_[i], 220);
+            lv_obj_set_style_pad_left(video_items_[i], 10, 0);
+            lv_obj_set_style_pad_ver(video_items_[i], 6, 0);
+            lv_label_set_long_mode(video_items_[i], LV_LABEL_LONG_SCROLL_CIRCULAR);
+            lv_label_set_text(video_items_[i], "");
+            lv_obj_set_style_text_line_space(video_items_[i], 4, 0);
+            lv_obj_align(video_items_[i], LV_ALIGN_TOP_LEFT, 5, 36 + i * 40);
+        }
+        
+        lv_obj_t* hint = lv_label_create(video_panel_);
+        lv_label_set_text(hint, LV_SYMBOL_UP " " LV_SYMBOL_DOWN " ch\xe1\xbb\x8dn | BOOT = ph\xc3\xa1t");
+        lv_obj_set_style_text_color(hint, lv_color_hex(0x556688), 0);
+        lv_obj_set_style_text_font(hint, &font_vietnamese_16, 0);
+        lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -6);
+        
+        esp_timer_create_args_t timer_args = {};
+        timer_args.callback = [](void* arg) {
+            auto* self = static_cast<XINGZHI_CUBE_1_54TFT_WIFI*>(arg);
+            self->HideVideoSelection();
+        };
+        timer_args.arg = this;
+        timer_args.name = "video_sel_timeout";
+        esp_timer_create(&timer_args, &video_selection_timer_);
+        
+        lvgl_port_unlock();
+    }
+
+    void ShowVideoSelection() {
+        // Ensure player exists and has scanned
+        if (!minitv_player_) {
+            minitv_player_ = new MiniTvPlayer(panel_, GetAudioCodec(), 240, 240);
+            minitv_player_->SetRepeatMode(MiniTvRepeatMode::REPEAT_ALL);
+            minitv_player_->OnDisplayAcquire([]() { lvgl_port_lock(0); });
+            minitv_player_->OnDisplayRelease([]() { lvgl_port_unlock(); });
+            minitv_player_->OnPlaybackFinished([this]() {
+                ESP_LOGI(TAG, "Video playback finished");
+                StopVideoMode();
+            });
+            minitv_player_->OnTrackChanged([this](const std::string& name) {
+                ESP_LOGI(TAG, "Video track: %s", name.c_str());
+            });
+            minitv_player_->OnError([this](const std::string& err) {
+                ESP_LOGE(TAG, "Video error: %s", err.c_str());
+                StopVideoMode();
+            });
+        }
+        if (minitv_player_->GetPlaylistSize() == 0) {
+            minitv_player_->ScanDirectory(std::string(SDCARD_MOUNT_POINT));
+        }
+        if (minitv_player_->GetPlaylistSize() == 0) {
+            GetDisplay()->ShowNotification("Can file .mjpeg");
+            return;
+        }
+
+        if (!video_panel_) CreateVideoSelectionPanel();
+        if (!video_panel_) return;
+        
+        video_selection_mode_ = true;
+        int cur = minitv_player_->GetCurrentIndex();
+        video_selected_index_ = (cur >= 0) ? cur : 0;
+        
+        UpdateVideoSelection();
+        
+        lvgl_port_lock(0);
+        lv_obj_remove_flag(video_panel_, LV_OBJ_FLAG_HIDDEN);
+        if (music_panel_) lv_obj_add_flag(music_panel_, LV_OBJ_FLAG_HIDDEN);
+        lvgl_port_unlock();
+        
+        esp_timer_stop(video_selection_timer_);
+        esp_timer_start_once(video_selection_timer_, 15000000);
+    }
+
+    void UpdateVideoSelection() {
+        if (!video_panel_ || !minitv_player_) return;
+        
+        int count = minitv_player_->GetPlaylistSize();
+        if (count == 0) return;
+        
+        int start = video_selected_index_ - VIDEO_VISIBLE_ITEMS / 2;
+        if (start < 0) start = 0;
+        if (start + VIDEO_VISIBLE_ITEMS > count) {
+            start = count - VIDEO_VISIBLE_ITEMS;
+            if (start < 0) start = 0;
+        }
+        
+        lvgl_port_lock(0);
+        
+        char title[64];
+        int cur_playing = minitv_player_->GetCurrentIndex();
+        snprintf(title, sizeof(title), LV_SYMBOL_VIDEO " Video (%d/%d)", 
+                 video_selected_index_ + 1, count);
+        lv_label_set_text(video_title_label_, title);
+        
+        for (int i = 0; i < VIDEO_VISIBLE_ITEMS; i++) {
+            int idx = start + i;
+            if (idx >= count) {
+                lv_label_set_text(video_items_[i], "");
+                lv_obj_set_style_bg_opa(video_items_[i], LV_OPA_0, 0);
+                continue;
+            }
+            
+            std::string name = minitv_player_->GetVideoName(idx);
+            char item_text[128];
+            if (idx == cur_playing && minitv_player_->GetState() == MiniTvState::PLAYING) {
+                snprintf(item_text, sizeof(item_text), LV_SYMBOL_PLAY " %s", name.c_str());
+            } else {
+                snprintf(item_text, sizeof(item_text), "%d. %s", idx + 1, name.c_str());
+            }
+            lv_label_set_text(video_items_[i], item_text);
+            
+            if (idx == video_selected_index_) {
+                lv_obj_set_style_bg_color(video_items_[i], lv_color_hex(0x9b59b6), 0);
+                lv_obj_set_style_bg_opa(video_items_[i], LV_OPA_40, 0);
+                lv_obj_set_style_text_color(video_items_[i], lv_color_hex(0xffffff), 0);
+                lv_obj_set_style_radius(video_items_[i], 5, 0);
+            } else if (idx == cur_playing && minitv_player_->GetState() == MiniTvState::PLAYING) {
+                lv_obj_set_style_bg_opa(video_items_[i], LV_OPA_20, 0);
+                lv_obj_set_style_bg_color(video_items_[i], lv_color_hex(0xff6b6b), 0);
+                lv_obj_set_style_text_color(video_items_[i], lv_color_hex(0xff6b6b), 0);
+            } else {
+                lv_obj_set_style_bg_opa(video_items_[i], LV_OPA_0, 0);
+                lv_obj_set_style_text_color(video_items_[i], lv_color_hex(0xbdc3c7), 0);
+            }
+        }
+        
+        lvgl_port_unlock();
+        
+        esp_timer_stop(video_selection_timer_);
+        esp_timer_start_once(video_selection_timer_, 15000000);
+    }
+
+    void HideVideoSelection() {
+        video_selection_mode_ = false;
+        if (video_panel_) {
+            lvgl_port_lock(0);
+            lv_obj_add_flag(video_panel_, LV_OBJ_FLAG_HIDDEN);
+            if (music_panel_ && (minitv_mode_ || music_mode_)) {
+                lv_obj_remove_flag(music_panel_, LV_OBJ_FLAG_HIDDEN);
+            }
+            lvgl_port_unlock();
+        }
+        if (video_selection_timer_) esp_timer_stop(video_selection_timer_);
+    }
+
+    void VideoSelectionMoveUp() {
+        if (!video_selection_mode_) return;
+        video_selected_index_--;
+        if (video_selected_index_ < 0) video_selected_index_ = minitv_player_->GetPlaylistSize() - 1;
+        UpdateVideoSelection();
+    }
+
+    void VideoSelectionMoveDown() {
+        if (!video_selection_mode_) return;
+        video_selected_index_++;
+        if (video_selected_index_ >= minitv_player_->GetPlaylistSize()) video_selected_index_ = 0;
+        UpdateVideoSelection();
+    }
+
+    void VideoSelectionConfirm() {
+        if (!video_selection_mode_) return;
+        int idx = video_selected_index_;
+        HideVideoSelection();
+        PlayVideoAt(idx);
+    }
+
+    void PlayVideoAt(int index) {
+        if (!minitv_player_ || index < 0 || index >= minitv_player_->GetPlaylistSize()) return;
+        
+        // Enter video mode if not already
+        if (!minitv_mode_) {
+            if (music_mode_) StopMusicMode();
+            if (radio_mode_) StopRadio();
+#if CONFIG_XIAOZHI_ENABLE_FRIEND_CONNECT
+            if (walkie_mode_) ExitWalkieMode();
+#endif
+            StreamPlayer_Stop();
+
+            minitv_mode_ = true;
+            auto& app = Application::GetInstance();
+            app.GetAudioService().EnableWakeWordDetection(false);
+            app.GetAudioService().SuspendPowerManagement();
+            power_save_timer_->SetEnabled(false);
+            ESP_LOGI(TAG, "Video: isolated mode (wake_word=OFF, power_mgmt=OFF, MQTT=alive)");
+        }
+        
+        minitv_player_->PlayAt(index);
+        ESP_LOGI(TAG, "Video playing: %s", minitv_player_->GetVideoName(index).c_str());
+    }
+
+    struct RadioStartParams {
+        XINGZHI_CUBE_1_54TFT_WIFI* self;
+        int station;
+    };
+
     void StartRadio(int station_index = 0) {
-        // Stop other music
-        if (music_mode_) StopMusicMode();
-        StreamPlayer_Stop();
+        // Defer to a FreeRTOS task — button callbacks run on esp_timer task
+        // which has limited stack and cannot create std::thread safely
+        auto* params = new RadioStartParams{this, station_index};
         
-        radio_mode_ = true;
-        radio_start_time_ = esp_timer_get_time();
+        // Allocate task stack from PSRAM (internal SRAM is too low)
+        // Use static vars so we can free on next call (vTaskDelete doesn't free static task memory)
+        static StackType_t* s_radio_stack = nullptr;
+        static StaticTask_t* s_radio_tcb = nullptr;
+        if (s_radio_stack) { heap_caps_free(s_radio_stack); s_radio_stack = nullptr; }
+        if (s_radio_tcb) { heap_caps_free(s_radio_tcb); s_radio_tcb = nullptr; }
         
-        // Keep MQTT/protocol alive during radio — do NOT call ResetProtocol()
-        auto& app = Application::GetInstance();
-        ESP_LOGI(TAG, "Radio: keeping MQTT/protocol alive");
+        const size_t RADIO_START_STACK = 4096;
+        s_radio_stack = (StackType_t*)heap_caps_malloc(RADIO_START_STACK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_radio_tcb = (StaticTask_t*)heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!s_radio_stack || !s_radio_tcb) {
+            ESP_LOGE(TAG, "StartRadio: failed to alloc PSRAM stack");
+            if (s_radio_stack) { heap_caps_free(s_radio_stack); s_radio_stack = nullptr; }
+            if (s_radio_tcb) { heap_caps_free(s_radio_tcb); s_radio_tcb = nullptr; }
+            delete params;
+            return;
+        }
         
-        RadioPlayer_PlayStation(station_index);
-        
-        // Disable power save timer during radio to prevent 60s sleep
-        power_save_timer_->SetEnabled(false);
-        
-        // Suspend AudioService power management to prevent codec output toggle
-        app.GetAudioService().SuspendPowerManagement();
-        
-        const char* name = RadioPlayer_GetStationName(station_index);
-        GetDisplay()->ShowNotification(std::string("Radio: ") + name);
-        ESP_LOGI(TAG, "Radio started: %s (LLM disabled)", name);
+        xTaskCreateStaticPinnedToCore([](void* arg) {
+            auto* p = static_cast<RadioStartParams*>(arg);
+            auto* self = p->self;
+            int station = p->station;
+            delete p;
+
+            // Stop other modes
+            if (self->music_mode_) self->StopMusicMode();
+            if (self->minitv_mode_) self->StopVideoMode();
+            StreamPlayer_Stop();
+            
+            self->radio_mode_ = true;
+            self->radio_start_time_ = esp_timer_get_time();
+            
+            auto& app = Application::GetInstance();
+            app.GetAudioService().EnableWakeWordDetection(false);
+            app.GetAudioService().SuspendPowerManagement();
+            self->power_save_timer_->SetEnabled(false);
+            ESP_LOGI(TAG, "Radio: isolated mode (wake_word=OFF, power_mgmt=OFF, MQTT=alive)");
+            
+            if (!RadioPlayer_PlayStation(station)) {
+                ESP_LOGE(TAG, "Radio: failed to start, restoring services");
+                self->radio_mode_ = false;
+                self->power_save_timer_->SetEnabled(true);
+                app.GetAudioService().ResumePowerManagement();
+                app.GetAudioService().EnableWakeWordDetection(true);
+                self->GetDisplay()->ShowNotification("Radio: Loi!");
+            } else {
+                const char* name = RadioPlayer_GetStationName(station);
+                self->GetDisplay()->ShowNotification(std::string("Radio: ") + name);
+                ESP_LOGI(TAG, "Radio started: %s", name);
+            }
+            
+            vTaskDelete(nullptr);
+        }, "start_radio", RADIO_START_STACK, params, 5, s_radio_stack, s_radio_tcb, tskNO_AFFINITY);
     }
 
     void StopRadio() {
@@ -1056,17 +1334,46 @@ private:
         radio_mode_ = false;
         RadioPlayer_Stop();
         
-        // Re-enable power save timer after radio stops
+        auto& app = Application::GetInstance();
+        
+        // === Restore all system services ===
+        // 1. Re-enable power save timer
         power_save_timer_->SetEnabled(true);
         
-        // Resume AudioService power management
-        auto& app2 = Application::GetInstance();
-        app2.GetAudioService().ResumePowerManagement();
+        // 2. Resume AudioService power management
+        app.GetAudioService().ResumePowerManagement();
         
-        // Protocol was kept alive, no need to reinitialize
-        ESP_LOGI(TAG, "Radio stopped, MQTT/protocol still active");
+        // 3. Re-enable wake word detection
+        app.GetAudioService().EnableWakeWordDetection(true);
+        
+        ESP_LOGI(TAG, "Radio stopped, all services restored");
         
         GetDisplay()->ShowNotification("Radio OFF");
+    }
+
+    // ===== Video Mode (MiniTV Player) =====
+    void StartVideoMode() {
+        // Show video selection list instead of auto-playing
+        ShowVideoSelection();
+    }
+
+    void StopVideoMode() {
+        if (!minitv_mode_) return;
+        minitv_mode_ = false;
+
+        if (minitv_player_) {
+            minitv_player_->Stop();
+        }
+
+        auto& app = Application::GetInstance();
+
+        // === Restore all system services ===
+        power_save_timer_->SetEnabled(true);
+        app.GetAudioService().ResumePowerManagement();
+        app.GetAudioService().EnableWakeWordDetection(true);
+
+        ESP_LOGI(TAG, "Video stopped, all services restored");
+        GetDisplay()->ShowNotification("Video OFF");
     }
 
     void ToggleLed() {
@@ -2110,10 +2417,23 @@ private:
                 return;
             }
             
+            // If in video selection mode - select and play
+            if (video_selection_mode_) {
+                VideoSelectionConfirm();
+                return;
+            }
+            
             // In radio mode - single click shows station selection
             if (radio_mode_) {
                 ESP_LOGI(TAG, "Boot button: show radio station list");
                 ShowRadioSelection();
+                return;
+            }
+            
+            // In video mode - single click shows video selection
+            if (minitv_mode_) {
+                ESP_LOGI(TAG, "Boot button: show video list");
+                ShowVideoSelection();
                 return;
             }
             
@@ -2162,6 +2482,10 @@ private:
                 HideRadioSelection();
                 return;
             }
+            if (video_selection_mode_) {
+                HideVideoSelection();
+                return;
+            }
             if (playlist_selection_mode_) {
                 HidePlaylistSelection();
                 return;
@@ -2185,6 +2509,13 @@ private:
             if (radio_mode_) {
                 ESP_LOGI(TAG, "Double-click: Radio → OFF");
                 StopRadio();
+                media_cycle_step_ = 0;
+                return;
+            }
+            // Double-click BOOT in video mode: exit video → idle
+            if (minitv_mode_) {
+                ESP_LOGI(TAG, "Double-click: Video → OFF");
+                StopVideoMode();
                 media_cycle_step_ = 0;
                 return;
             }
@@ -2237,6 +2568,12 @@ private:
             // In radio selection mode - scroll up
             if (radio_selection_mode_) {
                 RadioSelectionMoveUp();
+                return;
+            }
+            
+            // In video selection mode - scroll up
+            if (video_selection_mode_) {
+                VideoSelectionMoveUp();
                 return;
             }
             
@@ -2350,6 +2687,12 @@ private:
             // In radio selection mode - scroll down
             if (radio_selection_mode_) {
                 RadioSelectionMoveDown();
+                return;
+            }
+            
+            // In video selection mode - scroll down
+            if (video_selection_mode_) {
+                VideoSelectionMoveDown();
                 return;
             }
             
@@ -2667,6 +3010,7 @@ private:
             ESP_LOGW(TAG, "Cannot enter music mode - SD card not mounted");
             return;
         }
+        if (minitv_mode_) StopVideoMode();
         music_mode_ = true;
         {
             // Only stop AI chat if NOT called from LLM tool (to avoid conflict)
@@ -2890,15 +3234,15 @@ private:
                     if (music_mode_) {
                         int count = mp3_player_ ? mp3_player_->GetPlaylistSize() : 0;
                         // Delay actual playback to avoid conflict with LLM speaking
-                        xTaskCreate([](void* arg) {
+                        xTaskCreateWithCaps([](void* arg) {
                             auto* player = static_cast<Mp3Player*>(arg);
                             // Wait for LLM to finish speaking
                             vTaskDelay(pdMS_TO_TICKS(3000));
                             if (player) {
                                 player->Next();
                             }
-                            vTaskDelete(NULL);
-                        }, "music_delay", 2048, mp3_player_, 2, nullptr);
+                            vTaskDeleteWithCaps(NULL);
+                        }, "music_delay", 2048, mp3_player_, 2, nullptr, MALLOC_CAP_SPIRAM);
                         return std::string("Đã bật nhạc, tìm thấy " + std::to_string(count) + " bài hát. Nhạc sẽ bắt đầu sau vài giây.");
                     } else {
                         return std::string("Không thể phát nhạc. Kiểm tra thẻ nhớ SD");
@@ -3152,9 +3496,9 @@ public:
         robot_initialized_ = true;
         
         // Start robot control task
-        xTaskCreate([](void* arg) {
+        xTaskCreateWithCaps([](void* arg) {
             robot_control_task(arg);
-        }, "robot_task", 8192, nullptr, 5, nullptr);
+        }, "robot_task", 8192, nullptr, 5, nullptr, MALLOC_CAP_SPIRAM);
         
         // Register MCP tools for LLM control
         register_robot_mcp_tools();
@@ -3281,7 +3625,7 @@ public:
         friend_svc.SetOnActionCallback([](uint8_t action_id, int steps, int speed, int direction, int amount) {
             struct ActionArgs { uint8_t id; int steps; int speed; int dir; };
             ActionArgs* a = new ActionArgs{action_id, steps, speed, direction};
-            xTaskCreate([](void* p) {
+            xTaskCreateWithCaps([](void* p) {
                 ActionArgs* args = (ActionArgs*)p;
                 switch (args->id) {
                     case 2:  // WALK
@@ -3346,8 +3690,8 @@ public:
                 }
                 go_home();
                 delete args;
-                vTaskDelete(nullptr);
-            }, "friend_action", 3072, a, 3, nullptr);
+                vTaskDeleteWithCaps(nullptr);
+            }, "friend_action", 3072, a, 3, nullptr, MALLOC_CAP_SPIRAM);
         });
 
         ESP_LOGI(TAG, "Friend Connect (ESP-NOW) initialized — walkie-talkie ready (offline capable)");
@@ -3395,6 +3739,7 @@ public:
         });
         
         // Also create a delayed task to ensure webserver starts even if callback missed
+        // NOTE: Must use internal SRAM stack — webserver init does NVS/SPI flash reads
         xTaskCreate([](void* arg) {
             auto* self = static_cast<XINGZHI_CUBE_1_54TFT_WIFI*>(arg);
             // Wait up to 30 seconds for WiFi to get IP, polling every 2s

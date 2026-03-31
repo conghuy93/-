@@ -471,7 +471,7 @@ private:
         
         // Menu items: icon circles + labels, laid out horizontally
         const char* icons[] = { LV_SYMBOL_CALL, LV_SYMBOL_AUDIO, LV_SYMBOL_WIFI, LV_SYMBOL_VIDEO };
-        const char* labels[] = { "B\xe1\xbb\x99 \xc4\x91\xc3\xa0m", "Nh\xe1\xba\xa1" "c SD", "Radio", "Video" };
+        const char* labels[] = { "B\xe1\xbb\x99 \xc4\x91\xc3\xa0m", "Music", "Radio", "Video" };
         const uint32_t colors[] = { 0x2ecc71, 0x3498db, 0xe67e22, 0x9b59b6 };
         
         int spacing = 240 / APP_MENU_COUNT;
@@ -1257,6 +1257,15 @@ private:
             app.GetAudioService().EnableWakeWordDetection(false);
             app.GetAudioService().SuspendPowerManagement();
             power_save_timer_->SetEnabled(false);
+
+            // Auto LED: switch to music-reactive for video
+            if (!music_led_active_) {
+                led_state_t* led = get_led_state();
+                led_saved_before_music_ = *led;
+                music_led_active_ = true;
+                ninja_led_set_mode(LED_MODE_MUSIC_REACTIVE);
+            }
+
             ESP_LOGI(TAG, "Video: isolated mode (wake_word=OFF, power_mgmt=OFF, MQTT=alive)");
         }
         
@@ -1358,22 +1367,59 @@ private:
     }
 
     void StopVideoMode() {
+        // Always close the selection UI if open
+        if (video_selection_mode_) HideVideoSelection();
+
         if (!minitv_mode_) return;
         minitv_mode_ = false;
 
+        // minitv_player_->Stop() blocks (vTaskDelay) waiting for tasks to finish.
+        // Button callbacks run on esp_timer task — must NOT block.
+        // Defer the stop to a short-lived task.
         if (minitv_player_) {
-            minitv_player_->Stop();
+            struct StopCtx {
+                MiniTvPlayer* player;
+                XINGZHI_CUBE_1_54TFT_WIFI* self;
+            };
+            auto* ctx = new StopCtx{minitv_player_, this};
+            xTaskCreateWithCaps([](void* arg) {
+                auto* c = static_cast<StopCtx*>(arg);
+                c->player->Stop();
+
+                // Restore LED state
+                if (c->self->music_led_active_) {
+                    led_state_t* led = get_led_state();
+                    *led = c->self->led_saved_before_music_;
+                    ninja_led_update();
+                    c->self->music_led_active_ = false;
+                }
+
+                auto& app = Application::GetInstance();
+                c->self->power_save_timer_->SetEnabled(true);
+                app.GetAudioService().ResumePowerManagement();
+                app.GetAudioService().EnableWakeWordDetection(true);
+
+                ESP_LOGI(TAG, "Video stopped, all services restored");
+                c->self->GetDisplay()->ShowNotification("Video OFF");
+                delete c;
+                vTaskDeleteWithCaps(nullptr);
+            }, "stop_video", 3072, ctx, 5, nullptr, MALLOC_CAP_SPIRAM);
+        } else {
+            // Restore LED state
+            if (music_led_active_) {
+                led_state_t* led = get_led_state();
+                *led = led_saved_before_music_;
+                ninja_led_update();
+                music_led_active_ = false;
+            }
+
+            auto& app = Application::GetInstance();
+            power_save_timer_->SetEnabled(true);
+            app.GetAudioService().ResumePowerManagement();
+            app.GetAudioService().EnableWakeWordDetection(true);
+            ESP_LOGI(TAG, "Video stopped, all services restored");
+            GetDisplay()->ShowNotification("Video OFF");
         }
-
-        auto& app = Application::GetInstance();
-
-        // === Restore all system services ===
-        power_save_timer_->SetEnabled(true);
-        app.GetAudioService().ResumePowerManagement();
-        app.GetAudioService().EnableWakeWordDetection(true);
-
-        ESP_LOGI(TAG, "Video stopped, all services restored");
-        GetDisplay()->ShowNotification("Video OFF");
     }
 
     void ToggleLed() {
@@ -2497,37 +2543,42 @@ private:
         boot_button_.OnDoubleClick([this]() {
             power_save_timer_->WakeUp();
 
+            // Double-click BOOT: đóng mọi UI và thoát tất cả ứng dụng đang chạy
+
+            // Đóng app menu nếu đang hiện
+            if (app_menu_visible_) HideAppMenu();
+
+            // Đóng các selection UI nếu đang mở
+            if (video_selection_mode_) HideVideoSelection();
+            if (radio_selection_mode_) HideRadioSelection();
+            if (playlist_selection_mode_) HidePlaylistSelection();
+
+            // Dừng tất cả app đang chạy
+            bool any_stopped = false;
+
 #if CONFIG_XIAOZHI_ENABLE_FRIEND_CONNECT
-            // In walkie mode: double-click Boot = exit walkie mode
             if (walkie_mode_) {
                 ExitWalkieMode();
-                return;
+                any_stopped = true;
             }
 #endif
-
-            // Double-click BOOT in radio mode: exit radio → idle
             if (radio_mode_) {
-                ESP_LOGI(TAG, "Double-click: Radio → OFF");
                 StopRadio();
                 media_cycle_step_ = 0;
-                return;
+                any_stopped = true;
             }
-            // Double-click BOOT in video mode: exit video → idle
             if (minitv_mode_) {
-                ESP_LOGI(TAG, "Double-click: Video → OFF");
                 StopVideoMode();
                 media_cycle_step_ = 0;
-                return;
+                any_stopped = true;
             }
-            // Double-click BOOT: toggle SD Music ON/OFF
             if (music_mode_) {
-                ESP_LOGI(TAG, "Double-click: SD Music → OFF");
                 StopMusicMode();
                 media_cycle_step_ = 0;
-            } else {
-                ESP_LOGI(TAG, "Double-click: → SD Music");
-                StartMusicMode();
-                media_cycle_step_ = 1;
+                any_stopped = true;
+            }
+            if (any_stopped || video_selection_mode_ || radio_selection_mode_) {
+                ESP_LOGI(TAG, "Double-click BOOT: exited all apps");
             }
         });
 
@@ -2583,26 +2634,14 @@ private:
                 return;
             }
             
-            // *** In radio mode - INCREASE VOLUME ***
-            if (radio_mode_) {
-                float current_gain = RadioPlayer_GetVolumeGain();
-                float new_gain = current_gain + 0.5f;
-                if (new_gain > 8.0f) new_gain = 8.0f;
-                RadioPlayer_SetVolumeGain(new_gain);
-                char buf[32];
-                snprintf(buf, sizeof(buf), "Radio Vol: %.1fx", new_gain);
-                GetDisplay()->ShowNotification(buf);
-                return;
+            // All modes (including radio): adjust volume
+            {
+                auto codec = GetAudioCodec();
+                auto volume = codec->output_volume() + 10;
+                if (volume > 100) volume = 100;
+                codec->SetOutputVolume(volume);
+                if (!minitv_mode_) ShowVolumePopup(volume);
             }
-            
-            // All modes (including music): adjust volume
-            auto codec = GetAudioCodec();
-            auto volume = codec->output_volume() + 10;
-            if (volume > 100) {
-                volume = 100;
-            }
-            codec->SetOutputVolume(volume);
-            ShowVolumePopup(volume);
         });
 
         volume_up_button_.OnLongPress([this]() {
@@ -2619,7 +2658,7 @@ private:
             auto volume = codec->output_volume() + 5;
             if (volume > 100) volume = 100;
             codec->SetOutputVolume(volume);
-            ShowVolumePopup(volume);
+            if (!minitv_mode_) ShowVolumePopup(volume);
         });
 
         volume_up_button_.OnLongPressRepeat([this]() {
@@ -2636,7 +2675,7 @@ private:
             auto volume = codec->output_volume() + 5;
             if (volume > 100) volume = 100;
             codec->SetOutputVolume(volume);
-            ShowVolumePopup(volume);
+            if (!minitv_mode_) ShowVolumePopup(volume);
         });
 
         volume_up_button_.OnDoubleClick([this]() {
@@ -2702,26 +2741,14 @@ private:
                 return;
             }
             
-            // *** In radio mode - DECREASE VOLUME ***
-            if (radio_mode_) {
-                float current_gain = RadioPlayer_GetVolumeGain();
-                float new_gain = current_gain - 0.5f;
-                if (new_gain < 0.5f) new_gain = 0.5f;
-                RadioPlayer_SetVolumeGain(new_gain);
-                char buf[32];
-                snprintf(buf, sizeof(buf), "Radio Vol: %.1fx", new_gain);
-                GetDisplay()->ShowNotification(buf);
-                return;
+            // All modes (including radio): adjust volume
+            {
+                auto codec = GetAudioCodec();
+                auto volume = codec->output_volume() - 10;
+                if (volume < 0) volume = 0;
+                codec->SetOutputVolume(volume);
+                if (!minitv_mode_) ShowVolumePopup(volume);
             }
-            
-            // All modes (including music): adjust volume
-            auto codec = GetAudioCodec();
-            auto volume = codec->output_volume() - 10;
-            if (volume < 0) {
-                volume = 0;
-            }
-            codec->SetOutputVolume(volume);
-            ShowVolumePopup(volume);
         });
 
         volume_down_button_.OnLongPress([this]() {
@@ -2738,7 +2765,7 @@ private:
             auto volume = codec->output_volume() - 5;
             if (volume < 0) volume = 0;
             codec->SetOutputVolume(volume);
-            ShowVolumePopup(volume);
+            if (!minitv_mode_) ShowVolumePopup(volume);
         });
 
         volume_down_button_.OnLongPressRepeat([this]() {
@@ -2755,7 +2782,7 @@ private:
             auto volume = codec->output_volume() - 5;
             if (volume < 0) volume = 0;
             codec->SetOutputVolume(volume);
-            ShowVolumePopup(volume);
+            if (!minitv_mode_) ShowVolumePopup(volume);
         });
 
         volume_down_button_.OnDoubleClick([this]() {

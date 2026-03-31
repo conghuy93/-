@@ -2560,13 +2560,15 @@ void ninja_led_update(void) {
                 hue_offset = (hue_offset + 40) % 360; // shift color on each beat
             }
             
-            // How many LEDs to light based on energy
-            int num_leds = (int)(energy * LED_STRIP_COUNT + 0.5f);
-            if (num_leds > LED_STRIP_COUNT) num_leds = LED_STRIP_COUNT;
+            // Center-out: how many "rings" from center to light
+            // 10 LEDs → 5 rings: ring0={4,5}, ring1={3,6}, ring2={2,7}, ring3={1,8}, ring4={0,9}
+            int half = LED_STRIP_COUNT / 2; // 5
+            int num_rings = (int)(energy * half + 0.5f);
+            if (num_rings > half) num_rings = half;
             
-            // Peak LED marker position
-            int peak_led = (int)(peak_val * (LED_STRIP_COUNT - 1));
-            if (peak_led >= LED_STRIP_COUNT) peak_led = LED_STRIP_COUNT - 1;
+            // Peak ring position
+            int peak_ring = (int)(peak_val * (half - 1));
+            if (peak_ring >= half) peak_ring = half - 1;
             
             if (beat_flash > 0) {
                 // === BEAT FLASH: all LEDs burst in shifting hue ===
@@ -2582,29 +2584,35 @@ void ninja_led_update(void) {
                 }
                 beat_flash--;
             } else {
-                // === VU METER: LEDs light up proportional to energy ===
-                for (int i = 0; i < LED_STRIP_COUNT; i++) {
-                    if (i < num_leds) {
-                        // Color gradient: green(120) → yellow(60) → red(0) based on position
-                        uint16_t hue = (uint16_t)(120 - (i * 120 / LED_STRIP_COUNT));
+                // === VU METER: LEDs spread from center outward ===
+                for (int ring = 0; ring < half; ring++) {
+                    int led_left  = half - 1 - ring; // 4,3,2,1,0
+                    int led_right = half + ring;      // 5,6,7,8,9
+                    
+                    if (ring < num_rings) {
+                        // Color gradient: green(center) → yellow → red(edge)
+                        uint16_t hue = (uint16_t)(120 - (ring * 120 / half));
                         hue = (hue + hue_offset) % 360;
                         uint8_t val = (uint8_t)(energy * 255);
-                        if (val < 80) val = 80; // minimum brightness for lit LEDs
+                        if (val < 80) val = 80;
                         uint8_t vr, vg, vb;
                         hsv_to_rgb(hue, 255, val, &vr, &vg, &vb);
                         vr = apply_brightness(vr, led_state.brightness);
                         vg = apply_brightness(vg, led_state.brightness);
                         vb = apply_brightness(vb, led_state.brightness);
-                        led_strip_set_pixel(led_strip, i, vr, vg, vb);
-                    } else if (i == peak_led && peak_val > 0.05f) {
-                        // Peak hold indicator - white dot
+                        led_strip_set_pixel(led_strip, led_left,  vr, vg, vb);
+                        led_strip_set_pixel(led_strip, led_right, vr, vg, vb);
+                    } else if (ring == peak_ring && peak_val > 0.05f) {
+                        // Peak hold indicator - white dot on both sides
                         uint8_t pw = apply_brightness(180, led_state.brightness);
-                        led_strip_set_pixel(led_strip, i, pw, pw, pw);
+                        led_strip_set_pixel(led_strip, led_left,  pw, pw, pw);
+                        led_strip_set_pixel(led_strip, led_right, pw, pw, pw);
                     } else {
-                        // Background: dim blue glow based on ambient energy
+                        // Background: dim blue glow
                         uint8_t bg_glow = (uint8_t)(smooth_energy * 30);
                         bg_glow = apply_brightness(bg_glow, led_state.brightness);
-                        led_strip_set_pixel(led_strip, i, 0, 0, bg_glow);
+                        led_strip_set_pixel(led_strip, led_left,  0, 0, bg_glow);
+                        led_strip_set_pixel(led_strip, led_right, 0, 0, bg_glow);
                     }
                 }
             }

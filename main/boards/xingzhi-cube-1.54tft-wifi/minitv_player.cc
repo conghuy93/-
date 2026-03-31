@@ -1,6 +1,7 @@
 #include "minitv_player.h"
 
 #include <cstring>
+#include <cmath>
 #include <algorithm>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -21,6 +22,7 @@
 #include <esp_aac_dec.h>
 
 #include "../../audio/audio_codec.h"
+#include "robot_control.h"
 
 static const char* TAG = "MiniTV";
 
@@ -841,6 +843,19 @@ void MiniTvPlayer::AudioTask(void* param)
                 }
             }
 
+            // Compute audio energy for LED visualization
+            {
+                int64_t sum_sq = 0;
+                for (int i = 0; i < out_samples; i++) {
+                    int32_t s = pcm[i];
+                    sum_sq += s * s;
+                }
+                float rms = sqrtf((float)sum_sq / out_samples);
+                float energy_val = rms / 12000.0f;
+                if (energy_val > 1.0f) energy_val = 1.0f;
+                ninja_led_set_audio_energy(energy_val);
+            }
+
             // No resampling needed
             std::vector<int16_t> output(pcm, pcm + out_samples);
             self->codec_->OutputData(output);
@@ -962,6 +977,19 @@ void MiniTvPlayer::AudioTask(void* param)
                 }
             }
 
+            // Compute audio energy for LED visualization
+            {
+                int64_t sum_sq = 0;
+                for (int i = 0; i < mono_samples; i++) {
+                    int32_t s = mono_data[i];
+                    sum_sq += s * s;
+                }
+                float rms = sqrtf((float)sum_sq / mono_samples);
+                float energy_val = rms / 12000.0f;
+                if (energy_val > 1.0f) energy_val = 1.0f;
+                ninja_led_set_audio_energy(energy_val);
+            }
+
             // No resampling needed
             std::vector<int16_t> output(mono_data, mono_data + mono_samples);
             self->codec_->OutputData(output);
@@ -982,6 +1010,7 @@ void MiniTvPlayer::AudioTask(void* param)
         self->resampler_src_rate_ = 0;
     }
 
+    ninja_led_set_audio_energy(0.0f);
     ESP_LOGI(TAG, "Audio task finished");
     self->audio_done_ = true;
     vTaskDelete(nullptr);
